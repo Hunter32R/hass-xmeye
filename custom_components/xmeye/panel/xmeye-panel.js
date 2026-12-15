@@ -1094,6 +1094,11 @@ class XmeyePanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
+    // Local patch: archive playback pauses when the page is hidden
+    // (tab/app switch), instead of playing on unseen.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") this._pauseArchivePlayback();
+    });
     this._devices = [];
     this._entryId = null;
     this._detail = null;
@@ -2813,6 +2818,19 @@ class XmeyePanel extends HTMLElement {
    * there is nothing to do. Only an empty wall is dialled from scratch.
    */
   async _startWall() {
+    // Local patch: one opening at a time. Concurrent renders used to
+    // open two wall sockets for one tile; the overwritten socket's
+    // recorder pump then lived on with nobody able to stop it.
+    if (this._wallOpening) return this._wallOpening;
+    this._wallOpening = this._openWallOnce().catch(() => {});
+    try {
+      await this._wallOpening;
+    } finally {
+      this._wallOpening = null;
+    }
+  }
+
+  async _openWallOnce() {
     const { nativePlayerSupported: supported } = await nativeModule;
     if (!supported()) return;
 
@@ -2861,6 +2879,10 @@ class XmeyePanel extends HTMLElement {
    * rest rather than costing a connection of its own.
    */
   async _openWallSocket(canvases) {
+    // Local patch: generation guard. _stopWall() bumps the generation,
+    // so an opening that races a tab leave aborts instead of dialling
+    // a socket nobody will ever stop.
+    const gen = (this._wallGeneration = (this._wallGeneration || 0) + 1);
     const { WallSocket } = await nativeModule;
     const socket = new WallSocket(this._playerLog, null);
     socket.onChannelError = (channel, said) => {
@@ -2876,7 +2898,7 @@ class XmeyePanel extends HTMLElement {
     const entryId = this._entryId;
     const address = await this._socketAddress();
     // The wall was stopped for another recorder while this address was signed.
-    if (entryId !== this._entryId) return;
+    if (entryId !== this._entryId || gen !== this._wallGeneration) return;
     if (!address) {
       canvases.forEach((canvas) =>
         this._updateWallCell(Number(canvas.dataset.wall), { error: t("no address for the stream") })
@@ -2894,6 +2916,10 @@ class XmeyePanel extends HTMLElement {
     }
 
     const channels = [...socket.players.keys()];
+    if (gen !== this._wallGeneration) {
+      socket.stop();
+      return;
+    }
     socket.start(address, this._wallWanted()).catch((err) => {
       if (this._wallReader !== socket) return;
       this._noteDiag("wall", `socket failed: ${err.message || err}`);
@@ -3090,8 +3116,15 @@ class XmeyePanel extends HTMLElement {
   }
 
   _stopWall() {
+    this._wallGeneration = (this._wallGeneration || 0) + 1;
     this._ptzReleaseAll();
     if (this._wallReader) {
+      // Local patch: tell the server to drop every pump first. Its
+      // close handshake can stall behind a backlogged writer, which
+      // used to leave recorder pumps running after the tab was left.
+      try {
+        this._wallReader.setChannels([]);
+      } catch (err) {}
       this._wallReader.stop();
       this._wallReader = null;
     }
@@ -3154,6 +3187,8 @@ class XmeyePanel extends HTMLElement {
     const tile = this._wall.get(index);
     if (tile && index === this._soundChannel) tile.setGain(gain);
     if (this._native && this._live === index && this._liveSound) this._native.setGain(gain);
+    if (this._archivePlayer && index === this._selectedChannel)
+      this._archivePlayer.setGain(gain);
   }
 
   /** The AudioContext, made or woken inside the click that asked for sound. */
@@ -3323,7 +3358,7 @@ class XmeyePanel extends HTMLElement {
     // ×16 could never be reached and only ever showed as a broken promise.
     const rates = [1, 2, 4, 8];
     return `
-      <div class="player">
+      <div class="player" style="position:relative">
         <div class="player-head">
           <span id="playhead">${fmtStamp(p.start)} — ${t("channel {channel}", { channel: this._selectedChannel + 1 })}</span>
           <button class="ghost icon" id="closeplay"
@@ -3342,6 +3377,8 @@ class XmeyePanel extends HTMLElement {
                   }</button>
           <button class="ghost icon" id="nextevent"
                   title="${t("Next event")}">${eventIcon(false)}</button>
+          <button class="ghost icon" id="playfs"
+                  title="${t("Fullscreen (Esc to leave)")}">${fullscreenIcon()}</button>
           <div class="rates">
             ${rates
               .map(
@@ -3350,8 +3387,16 @@ class XmeyePanel extends HTMLElement {
               )
               .join("")}
           </div>
+          <input type="range" id="playvol" min="0" max="100" step="1"
+                 value="${this._volume(this._selectedChannel)}"
+                 style="width:64px;flex:none" aria-label="${t("Volume")}"
+                 title="${t("Volume")}: ${volumeLabel(this._volume(this._selectedChannel))}">
+          <input type="range" id="playscrub" min="0" max="1000" step="1" value="0"
+                 style="flex:1;min-width:80px" aria-label="Seek">
           <div class="player-time" id="playtime">${fmtStamp(p.position ?? p.start)}</div>
         </div>
+        <div id="playscrubtip" hidden
+             style="position:absolute;bottom:52px;transform:translateX(-50%);background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:6px;padding:2px 8px;font-size:12px;pointer-events:none;z-index:5"></div>
       </div>`;
   }
 
@@ -3364,7 +3409,36 @@ class XmeyePanel extends HTMLElement {
    * player thins what it cannot decode in time. The speed actually reached is
    * shown beside the one asked for, because the link, not the wish, decides it.
    */
-  async _startPlayback(when) {
+  // Local patch: debounce rapid seeks (flipping through history rows or
+  // tapping the timeline repeatedly). Each start opens a new recorder
+  // session, and bursts of them timed out logins with 502s.
+  // Local patch: serialize archive starts. Rapid seeks used to spawn
+  // overlapping playback sessions and the recorder timed logins out
+  // with 502s. Only the latest request runs, and the next one waits
+  // until the previous start has at least begun its stream.
+  _startPlayback(when, until) {
+    this._playbackPending = [when, until];
+    if (this._playbackStarting) return;
+    this._drainPlaybackQueue();
+  }
+
+  async _drainPlaybackQueue() {
+    if (this._playbackStarting || !this._playbackPending) return;
+    this._playbackStarting = true;
+    const [when, until] = this._playbackPending;
+    this._playbackPending = null;
+    try {
+      await this._startPlaybackNow(when, until);
+    } finally {
+      this._playbackStarting = false;
+      if (this._playbackPending) {
+        await new Promise((r) => setTimeout(r, 300));
+        this._drainPlaybackQueue();
+      }
+    }
+  }
+
+  async _startPlaybackNow(when, until) {
     // Seeking inside a player that is already up keeps its canvas, and a canvas
     // keeps its picture: where we were stays on screen until the first frame of
     // where we are going arrives. Rendering the tab again would put an empty
@@ -3373,9 +3447,14 @@ class XmeyePanel extends HTMLElement {
     const inPlace =
       Boolean(this._playback) && Boolean(this.shadowRoot.getElementById("playcanvas"));
     this._stopPlayback();
+    this._videoZoom = { scale: 1, tx: 0, ty: 0 };
+    const oldCanvas = this.shadowRoot.getElementById("playcanvas");
+    if (oldCanvas) oldCanvas.style.transform = "";
+    const oldHead = this.shadowRoot.querySelector(".player-head");
+    if (oldHead) oldHead.style.display = "";
     const day = this._recordingsDay;
     const start = when instanceof Date ? when : new Date(`${day}T00:00:00`);
-    const end = new Date(`${day}T23:59:59`);
+    const end = until instanceof Date ? until : new Date(`${day}T23:59:59`);
     this._playback = {
       start: start.getTime(),
       end: end.getTime(),
@@ -3395,9 +3474,14 @@ class XmeyePanel extends HTMLElement {
     // exactly what switching camera looked like: an error, and the previous
     // camera's last frame left on screen.
     const mine = () => this._archivePlayer === player;
+    // Local patch: resolves on the first decoded frame so the start
+    // queue can wait for an actual picture, not just a started fetch.
+    let resolveFirstFrame;
+    const firstFrame = new Promise((resolve) => (resolveFirstFrame = resolve));
     const player = new Player(
       canvas,
       (stats) => {
+        if (stats && stats.decoded > 0) resolveFirstFrame();
         if (mine()) this._updatePlaybackTime(stats);
       },
       (reason) => {
@@ -3409,6 +3493,11 @@ class XmeyePanel extends HTMLElement {
       { rate: this._playback.rate }
     );
     this._archivePlayer = player;
+    // Local patch: hear the archive. The shared context is made inside
+    // the click that started playback; AudioOut is per player and is
+    // closed by stop() on seek/close, the context itself stays open.
+    const audioContext = this._audioContext();
+    if (audioContext) player.setSound(audioContext, this._gain(this._selectedChannel));
 
     const params = new URLSearchParams({
       start: toLocalIso(start),
@@ -3424,6 +3513,12 @@ class XmeyePanel extends HTMLElement {
         if (!mine()) return;
         this._failPlayback(String(err.message || err));
       });
+    // Local patch: the start queue waits for the first picture (or a
+    // few seconds) before letting the next seek open another session.
+    await Promise.race([
+      firstFrame,
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
   }
 
   /**
@@ -3660,6 +3755,7 @@ class XmeyePanel extends HTMLElement {
    * followed by hunting for the place again.
    */
   _zoomTimeline(fraction, factor) {
+    this._spanTouchedAt = performance.now();
     const { scale: was, start } = this._span;
     const scale = Math.min(MAX_ZOOM, Math.max(1, was * factor));
     if (scale === was) return;
@@ -3669,6 +3765,7 @@ class XmeyePanel extends HTMLElement {
   }
 
   _panTimeline(fraction) {
+    this._spanTouchedAt = performance.now();
     const { scale, start } = this._span;
     this._span = this._clampSpan(scale, start - fraction / scale);
     this._drawTrack();
@@ -3758,6 +3855,7 @@ class XmeyePanel extends HTMLElement {
   }
 
   _stopPlayback() {
+    this._playbackPending = null;
     if (this._archivePlayer) {
       this._archivePlayer.stop();
       this._archivePlayer = null;
@@ -3771,9 +3869,56 @@ class XmeyePanel extends HTMLElement {
   }
 
   /** Update the time and cursor without redrawing the player. */
+  // Local patch: the progress slider moves over the recording that
+  // contains the current position, cached on the playback object.
+  // The cached range only changes when playback genuinely crosses
+  // into another recording, so mid-file the thumb never flips ranges.
+  _scrubRange() {
+    const p = this._playback;
+    if (!p) return null;
+    const pos = p.position ?? p.start;
+    const recs = this._recordings && this._recordings.recordings;
+    if (recs && recs.length) {
+      const cur = recs.find((r) => {
+        const b = new Date(r.begin).getTime();
+        const e = new Date(r.end).getTime();
+        return pos >= b && pos < e;
+      });
+      if (cur) {
+        const b = new Date(cur.begin).getTime();
+        const e = new Date(cur.end).getTime();
+        if (p.scrubStart !== b || p.scrubEnd !== e) {
+          p.scrubStart = b;
+          p.scrubEnd = e;
+        }
+        return [b, e];
+      }
+    }
+    if (p.scrubStart !== undefined && p.scrubEnd !== undefined) {
+      return [p.scrubStart, p.scrubEnd];
+    }
+    return [p.start, p.end];
+  }
+
+  // Local patch: pause archive playback (and detach its sound at once)
+  // when the viewer leaves the archive tab or hides the page. Resume is
+  // manual via the play button, which re-attaches sound in its handler.
+  _pauseArchivePlayback() {
+    if (!this._playback || !this._archivePlayer || this._archivePlayer.paused) return;
+    this._archivePlayer.pause();
+    this._archivePlayer.setSound(null);
+    this._playback.paused = true;
+  }
+
   _updatePlaybackTime(stats) {
     if (!this._playback || !stats.position) return;
     const previous = this._playback.position;
+    // Local patch: recorder keyframe stamps are second-granular and the
+    // server clock resyncs to them, occasionally stepping backwards.
+    // Within one playback session the position never legitimately goes
+    // backwards (seeks create a fresh _playback), so clamp it monotonic
+    // to keep the timecode and progress thumb from jittering.
+    if (previous && stats.position < previous) stats.position = previous;
     this._playback.position = stats.position;
 
     // The recorder feeds the archive at its own pace and may not reach the
@@ -3788,10 +3933,64 @@ class XmeyePanel extends HTMLElement {
 
     const label = this.shadowRoot.getElementById("playtime");
     if (label) {
-      const actual = this._playback.actual;
-      label.textContent =
-        fmtStamp(this._playback.position) +
-        (actual ? t("  (really ×{rate})", { rate: actual.toFixed(1) }) : "");
+      // Local patch: no measured-speed suffix beside the timecode - it
+      // kept changing the label width and made the bar beside it jump.
+      label.textContent = fmtStamp(this._playback.position);
+    }
+    const scrub = this.shadowRoot.getElementById("playscrub");
+    if (scrub && !scrub.dataset.scrubbing) {
+      const range = this._scrubRange();
+      if (range && range[1] > range[0]) {
+        const raw = Math.min(
+          1000,
+          Math.max(
+            0,
+            Math.round((1000 * (this._playback.position - range[0])) / (range[1] - range[0]))
+          )
+        );
+        const key = `${range[0]}/${range[1]}`;
+        if (this._playback._scrubKey !== key) {
+          this._playback._scrubKey = key;
+          this._playback._scrubShown = raw;
+        } else {
+          this._playback._scrubShown = Math.max(this._playback._scrubShown || 0, raw);
+        }
+        scrub.value = String(this._playback._scrubShown);
+      }
+    }
+    // Local patch: stats arrive about once a second; extrapolate the
+    // thumb between them on animation frames so it glides instead of
+    // stepping. The stats tick above still anchors it every second.
+    if (!this._scrubRaf) {
+      const step = () => {
+        const el = this.shadowRoot.getElementById("playscrub");
+        const pb = this._playback;
+        if (!el || !pb || !this._archivePlayer || this._archivePlayer.paused) {
+          this._scrubRaf = null;
+          return;
+        }
+        if (!el.dataset.scrubbing) {
+          const range = this._scrubRange();
+          if (range && range[1] > range[0] && pb.position != null) {
+            const elapsed = pb.measuredAt ? performance.now() - pb.measuredAt : 0;
+            const pos = pb.position + elapsed * (pb.rate || 1);
+            const raw = Math.min(
+              1000,
+              Math.max(0, Math.round((1000 * (pos - range[0])) / (range[1] - range[0])))
+            );
+            const key = `${range[0]}/${range[1]}`;
+            if (pb._scrubKey !== key) {
+              pb._scrubKey = key;
+              pb._scrubShown = raw;
+            } else {
+              pb._scrubShown = Math.max(pb._scrubShown || 0, raw);
+            }
+            el.value = String(pb._scrubShown);
+          }
+        }
+        this._scrubRaf = requestAnimationFrame(step);
+      };
+      this._scrubRaf = requestAnimationFrame(step);
     }
 
     const { from, to, span } = this._timeSpan();
@@ -3799,7 +3998,11 @@ class XmeyePanel extends HTMLElement {
     // leave the reader chasing it, the window follows: when the cursor reaches
     // the last sixth it is put back near the start of the view, so the picture
     // and the bar stay describing the same moment.
-    if (this._span.scale > 1 && (stats.position > to - span * 0.15 || stats.position < from)) {
+    if (
+      this._span.scale > 1 &&
+      (!this._spanTouchedAt || now - this._spanTouchedAt > 10000) &&
+      (stats.position > to - span * 0.15 || stats.position < from)
+    ) {
       this._span = this._clampSpan(
         this._span.scale,
         (stats.position - this._dayStart() - span * 0.15) / DAY_MS
@@ -3850,15 +4053,14 @@ class XmeyePanel extends HTMLElement {
           <span class="chip">${t("Total: {count}", { count: rec.count })} · ${fmtBytes(rec.total_bytes)}</span>
         </div>
       </div>
-      <table class="data">
+      <div style="max-height:60vh;overflow-y:auto"><table class="data">
         <thead><tr><th>${t("Start")}</th><th>${t("End")}</th><th>${t("Event")}</th>
               <th>${t("Size")}</th><th>${t("File")}</th></tr></thead>
         <tbody>
-          ${rec.recordings
-            .slice(0, 300)
+          ${rec.recordings.slice().reverse()
             .map(
               (r) => `
-            <tr>
+            <tr class="rec-row" data-begin="${escapeHtml(r.begin)}" data-end="${escapeHtml(r.end)}" style="cursor:pointer" title="${t("Play")}">
               <td>${fmtClock(r.begin)}</td>
               <td>${fmtClock(r.end)}</td>
               <td><span class="chip small"><i style="background:${
@@ -3871,11 +4073,7 @@ class XmeyePanel extends HTMLElement {
             .join("")}
         </tbody>
       </table>
-      ${
-        rec.recordings.length > 300
-          ? `<div class="hint pad">${t("Showing the first 300 of {count}.", { count: rec.recordings.length })}</div>`
-          : ""
-      }`;
+      </div>`;
   }
 
   _config() {
@@ -5413,6 +5611,12 @@ class XmeyePanel extends HTMLElement {
     const root = this.shadowRoot;
     root.querySelectorAll(".tab").forEach((el) =>
       el.addEventListener("click", () => {
+        // Local patch: leaving the archive tab pauses archive playback.
+        if (el.dataset.tab !== "archive") this._pauseArchivePlayback();
+        // Local patch: leaving the main (overview) tab stops the wall
+        // socket, so its recorder pumps do not linger behind the
+        // other tabs holding recorder connections in the background.
+        if (el.dataset.tab !== "overview") this._stopWall();
         this._tab = el.dataset.tab;
         // The settings form has nothing to show until the section is read, so
         // opening the tab starts that rather than waiting for another click.
@@ -5490,21 +5694,201 @@ class XmeyePanel extends HTMLElement {
 
     this._bindTimeline(root);
 
+    // Local patch: a history row plays its recording from its start.
+    root.querySelectorAll(".rec-row").forEach((row) =>
+      row.addEventListener("click", () => {
+        const begin = new Date(row.dataset.begin);
+        const end = new Date(row.dataset.end);
+        if (!Number.isNaN(begin.getTime()))
+          this._startPlayback(begin, Number.isNaN(end.getTime()) ? undefined : end);
+      })
+    );
+
+    // Local patch: scrub within the current playback range on release.
+    const scrub = root.getElementById("playscrub");
+    if (scrub) {
+      const tip = root.getElementById("playscrubtip");
+      // Local patch: freeze the range at drag start so the thumb and
+      // the tooltip cannot switch files underneath the finger.
+      const frozenRange = () =>
+        scrub.dataset.r0 !== undefined
+          ? [Number(scrub.dataset.r0), Number(scrub.dataset.r1)]
+          : this._scrubRange();
+      const showTip = () => {
+        const range = frozenRange();
+        if (!range || !tip) return;
+        const frac = Number(scrub.value) / 1000;
+        tip.textContent = fmtStamp(range[0] + frac * (range[1] - range[0]));
+        const wrap = root.querySelector(".player");
+        if (wrap) {
+          const wr = wrap.getBoundingClientRect();
+          const sr = scrub.getBoundingClientRect();
+          tip.style.left = `${sr.left - wr.left + frac * sr.width}px`;
+        }
+        tip.hidden = false;
+      };
+      const hideTip = () => {
+        if (tip) tip.hidden = true;
+      };
+      scrub.addEventListener("pointerdown", () => {
+        const range = this._scrubRange();
+        if (range) {
+          scrub.dataset.r0 = String(range[0]);
+          scrub.dataset.r1 = String(range[1]);
+        }
+        scrub.dataset.scrubbing = "1";
+        showTip();
+      });
+      scrub.addEventListener("input", showTip);
+      scrub.addEventListener("change", () => {
+        const range = frozenRange();
+        const frac = Number(scrub.value) / 1000;
+        const endAt = this._playback ? this._playback.end : undefined;
+        delete scrub.dataset.r0;
+        delete scrub.dataset.r1;
+        if (range && Number.isFinite(frac)) {
+          const when = new Date(range[0] + frac * (range[1] - range[0]));
+          this._startPlayback(when, endAt !== undefined ? new Date(endAt) : undefined);
+        }
+        scrub.dataset.scrubbing = "";
+        hideTip();
+      });
+      scrub.addEventListener("blur", hideTip);
+    }
+
+    // Local patch: pinch to zoom the archive picture itself (in the
+    // window and in fullscreen alike - same canvas element), drag to
+    // pan while zoomed, double-tap to reset. Zoom is around the centre.
+    const playCanvas = root.getElementById("playcanvas");
+    if (playCanvas && !playCanvas.dataset.zoomBound) {
+      playCanvas.dataset.zoomBound = "1";
+      if (!this._videoZoom) this._videoZoom = { scale: 1, tx: 0, ty: 0 };
+      const pts = new Map();
+      let pinchSpread = 0;
+      let wasPinch = false;
+      let lastTapAt = 0;
+      let lastTapX = 0;
+      let lastTapY = 0;
+      const applyZoom = () => {
+        const z = this._videoZoom;
+        playCanvas.style.transform =
+          z.scale === 1 ? "" : `translate(${z.tx}px, ${z.ty}px) scale(${z.scale})`;
+        // Local patch: while zoomed, the picture uses the head's space
+        // too instead of sliding underneath it.
+        const head = root.querySelector(".player-head");
+        if (head) head.style.display = z.scale > 1 ? "none" : "";
+      };
+      const clampZoom = () => {
+        const z = this._videoZoom;
+        const w = playCanvas.offsetWidth || 1;
+        const h = playCanvas.offsetHeight || 1;
+        const mx = (w * (z.scale - 1)) / 2;
+        const my = (h * (z.scale - 1)) / 2;
+        z.tx = Math.min(mx, Math.max(-mx, z.tx));
+        z.ty = Math.min(my, Math.max(-my, z.ty));
+        if (z.scale <= 1.001) {
+          z.scale = 1;
+          z.tx = 0;
+          z.ty = 0;
+        }
+      };
+      playCanvas.addEventListener("pointerdown", (event) => {
+        try {
+          playCanvas.setPointerCapture(event.pointerId);
+        } catch (err) {}
+        pts.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (pts.size === 2) {
+          wasPinch = true;
+          const [a, b] = [...pts.values()];
+          pinchSpread = Math.hypot(a.x - b.x, a.y - b.y);
+        }
+      });
+      playCanvas.addEventListener("pointermove", (event) => {
+        if (!pts.has(event.pointerId)) return;
+        const prev = pts.get(event.pointerId);
+        pts.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        const z = this._videoZoom;
+        if (pts.size >= 2) {
+          const [a, b] = [...pts.values()];
+          const spread = Math.hypot(a.x - b.x, a.y - b.y);
+          if (spread > 0 && pinchSpread > 0) {
+            z.scale = Math.min(4, Math.max(1, z.scale * (spread / pinchSpread)));
+            pinchSpread = spread;
+            clampZoom();
+            applyZoom();
+          }
+          return;
+        }
+        if (z.scale > 1) {
+          z.tx += event.clientX - prev.x;
+          z.ty += event.clientY - prev.y;
+          clampZoom();
+          applyZoom();
+        }
+      });
+      const lift = (event) => {
+        const had = pts.delete(event.pointerId);
+        if (playCanvas.hasPointerCapture(event.pointerId))
+          playCanvas.releasePointerCapture(event.pointerId);
+        if (pts.size >= 2) {
+          const [a, b] = [...pts.values()];
+          pinchSpread = Math.hypot(a.x - b.x, a.y - b.y);
+          return;
+        }
+        if (pts.size === 1) return;
+        pinchSpread = 0;
+        if (had && !wasPinch && event.type === "pointerup") {
+          const now = performance.now();
+          const dx = event.clientX - lastTapX;
+          const dy = event.clientY - lastTapY;
+          if (now - lastTapAt < 350 && Math.hypot(dx, dy) < 40) {
+            this._videoZoom = { scale: 1, tx: 0, ty: 0 };
+            applyZoom();
+            lastTapAt = 0;
+          } else {
+            lastTapAt = now;
+            lastTapX = event.clientX;
+            lastTapY = event.clientY;
+          }
+        }
+        wasPinch = false;
+      };
+      playCanvas.addEventListener("pointerup", lift);
+      playCanvas.addEventListener("pointercancel", (event) => {
+        pts.delete(event.pointerId);
+        if (pts.size < 2) pinchSpread = 0;
+        wasPinch = false;
+      });
+      applyZoom();
+    }
+
     const playPause = root.getElementById("playpause");
     if (playPause)
       playPause.addEventListener("click", () => {
         if (!this._archivePlayer) return;
         if (this._archivePlayer.paused) {
           this._archivePlayer.resume();
+          // Local patch: sound was detached on pause/tab-leave; reattach
+          // it here, inside the click that resumes playback.
+          const ctx = this._audioContext();
+          if (ctx) this._archivePlayer.setSound(ctx, this._gain(this._selectedChannel));
           this._playback.paused = false;
           playPause.innerHTML = pauseIcon();
           playPause.title = t("Pause");
         } else {
           this._archivePlayer.pause();
+          this._archivePlayer.setSound(null);
           this._playback.paused = true;
           playPause.innerHTML = playIcon();
           playPause.title = t("Play");
         }
+      });
+
+    const playVol = root.getElementById("playvol");
+    if (playVol)
+      playVol.addEventListener("input", () => {
+        this._setVolume(this._selectedChannel, playVol.value);
+        playVol.title = `${t("Volume")}: ${volumeLabel(playVol.value)}`;
       });
 
     root.querySelectorAll(".rate").forEach((button) =>
@@ -5523,6 +5907,28 @@ class XmeyePanel extends HTMLElement {
     if (back) back.addEventListener("click", () => this._jumpEvent(false));
     const forward = root.getElementById("nextevent");
     if (forward) forward.addEventListener("click", () => this._jumpEvent(true));
+
+    const playFs = root.getElementById("playfs");
+    if (playFs)
+      playFs.addEventListener("click", () => {
+        const wrap = root.querySelector(".player");
+        if (!wrap) return;
+        const open = document.fullscreenElement || document.webkitFullscreenElement;
+        if (open) {
+          (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+          return;
+        }
+        const request = wrap.requestFullscreen || wrap.webkitRequestFullscreen;
+        if (!request) return;
+        Promise.resolve(request.call(wrap))
+          .then(() => {
+            try {
+              const o = screen.orientation;
+              if (o && o.lock) o.lock("landscape").catch(() => {});
+            } catch (err) {}
+          })
+          .catch(() => {});
+      });
 
     const closePlay = root.getElementById("closeplay");
     if (closePlay) closePlay.addEventListener("click", () => this._closePlayback());
@@ -6303,8 +6709,16 @@ const STYLES = `
   .player-head { display:flex; justify-content:space-between; align-items:center;
     padding:10px 14px; background: var(--card-background-color); font-size:14px; }
   .player-screen { background:#000; display:flex; align-items:center;
-    justify-content:center; max-height:60vh; }
-  .player-screen canvas { max-width:100%; max-height:60vh; display:block; }
+    justify-content:center; max-height:60vh; overflow:hidden; }
+  .player-screen canvas { max-width:100%; max-height:60vh; display:block;
+    touch-action:none; }
+  .player:fullscreen { display:flex; flex-direction:column; background:#000; }
+  .player:fullscreen .player-screen { flex:1; min-height:0; max-height:none; }
+  .player:fullscreen .player-screen canvas { width:100%; height:100%;
+    max-width:none; max-height:none; object-fit:contain; }
+  .player:fullscreen .player-head { display:none; }
+  .player:fullscreen .player-bar { position:absolute; left:0; right:0; bottom:0;
+    z-index:5; background:rgba(0,0,0,.55); }
   .player-bar { display:flex; align-items:center; gap:6px; padding:10px 14px;
     background: var(--card-background-color); flex-wrap:wrap; }
   /* The picture no longer blanks when a stream fails, so the failure has to say
