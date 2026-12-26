@@ -34,7 +34,7 @@ import json
 import logging
 import struct
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from urllib.parse import quote
 
@@ -56,6 +56,12 @@ from .xmeyelib import (
 from .xmeyelib.frames import SAMPLE_RATES
 
 _LOGGER = logging.getLogger(__name__)
+
+#: Local patch: one archive stream per recorder channel at a time.
+_ARCHIVE_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
+_ARCHIVE_TASKS: dict[tuple[str, int], asyncio.Task] = {}
+#: Local patch: recently fetched file-index ranges per channel/day.
+_DAY_CACHE: dict[tuple[str, int, str], tuple[float, datetime, datetime, list]] = {}
 
 _FRAME_HEADER = struct.Struct("<BId")
 
@@ -138,116 +144,271 @@ class XmeyePlaybackView(HomeAssistantView):
         end = end.replace(tzinfo=None)
         stream_index = 0 if request.query.get("stream", "main") == "main" else 1
 
-        # Playback has to go by file name, not by time. Asking the recorder for a
-        # time range ignores the channel entirely — every ByTime request comes
-        # back as channel 0, whatever Channel says — while a request naming a
-        # recording plays that recording's channel correctly. Measured on the
-        # device: Channel in Parameter, Channel in OPPlayBack, ChannelNo and a
-        # channel bitmask all returned channel 0, and only ByName worked.
+        # Local patch: one archive session per channel at a time. A new
+        # seek cancels the previous handler and waits for its cleanup
+        # (logout + socket close) instead of racing it for a login slot.
+        _archive_key = (entry_id, channel_index)
+        _archive_lock = _ARCHIVE_LOCKS.setdefault(_archive_key, asyncio.Lock())
+        _this_task = asyncio.current_task()
+        _prev_task = _ARCHIVE_TASKS.get(_archive_key)
+        _ARCHIVE_TASKS[_archive_key] = _this_task
+        if (
+            _prev_task is not None
+            and _prev_task is not _this_task
+            and not _prev_task.done()
+        ):
+            _prev_task.cancel()
+        _archive_acquired = False
         try:
-            async with coordinator.lock:
-                records = await coordinator.client.search_files(
-                    begin, end, channel=channel_index
+            try:
+                await asyncio.wait_for(_archive_lock.acquire(), timeout=25)
+                _archive_acquired = True
+            except TimeoutError:
+                return web.Response(
+                    status=HTTPStatus.BAD_GATEWAY, text="Playback busy"
                 )
-        except XmeyeError as err:
-            return web.Response(status=HTTPStatus.BAD_GATEWAY, text=str(err))
-
-        # A recording that started before the requested moment still holds it.
-        wanted = sorted(
-            (r for r in records if r.begin and r.end and r.end > begin and r.begin < end),
-            key=lambda r: r.begin,
-        )
-        if not wanted:
-            return web.Response(
-                status=HTTPStatus.NOT_FOUND, text="No recordings in that range"
-            )
-
-        response = web.StreamResponse(
-            status=HTTPStatus.OK,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-        sent_header = False
-        frames = skipped = 0
-        archive: ArchiveStream | None = None
-        # One clock for the whole run, so crossing into the next recording is
-        # just another keyframe the timeline follows.
-        clock = MediaClock()
-
-        try:
-            # One recording is one session, so playing across a stretch of the
-            # day means walking the files in order.
-            for record in wanted:
-                archive = ArchiveStream(
-                    entry.data["host"],
-                    username=entry.data["username"],
-                    password=entry.data["password"],
-                    port=entry.data["port"],
-                    channel=channel_index,
-                )
-                archive.stream_index = stream_index
-                await archive.start()
-                # The moment asked for is passed to every recording of the run.
-                # The firmware starts the file there, to the second, and ignores
-                # it outside the file's own bounds — so only the recording that
-                # holds the moment acts on it, and the rest play from their
-                # start. Without it a click at 14:30 inside a recording that
-                # began at 14:22 played from 14:22, and these run to
-                # thirty-eight minutes: aiming at the timeline was pointless.
-                async for frame in archive.frames(record, begin=begin, timeout=25):
-                    if not frame.is_video or not frame.has_valid_nal:
-                        skipped += not frame.has_valid_nal
-                        continue
-
-                    if not sent_header:
-                        if not frame.keyframe:
-                            continue
-                        header = json.dumps(
-                            {
-                                "codec": frame.codec,
-                                "width": frame.width,
-                                "height": frame.height,
-                                "fps": frame.fps or 25,
-                                "start": begin.isoformat(),
-                                "end": end.isoformat(),
-                            }
-                        ).encode()
-                        await response.prepare(request)
-                        await response.write(len(header).to_bytes(4, "little") + header)
-                        sent_header = True
-
-                    stamp = clock.stamp(frame, record.begin) * 1000
-                    await response.write(
-                        _FRAME_HEADER.pack(
-                            1 if frame.keyframe else 0, len(frame.payload), stamp
+            # Playback has to go by file name, not by time. Asking the recorder for a
+            # time range ignores the channel entirely — every ByTime request comes
+            # back as channel 0, whatever Channel says — while a request naming a
+            # recording plays that recording's channel correctly. Measured on the
+            # device: Channel in Parameter, Channel in OPPlayBack, ChannelNo and a
+            # channel bitmask all returned channel 0, and only ByName worked.
+            try:
+                # Local patch: cache the fetched file-index range for
+                # 60s. Repeated seeks in one session otherwise re-page
+                # OPFileQuery (64 files a page) under the coordinator
+                # lock on every seek, which dominated start latency.
+                # A seek earlier/wider than the cached range, or an
+                # empty result, always refetches, so a stale cache can
+                # never mask the newest recording for long.
+                _day_start = begin.replace(hour=0, minute=0, second=0, microsecond=0)
+                _day_end = _day_start + timedelta(days=1)
+                _use_cache = end <= _day_end
+                _cache_key = (entry_id, channel_index, _day_start.date().isoformat())
+                _cached = _DAY_CACHE.get(_cache_key)
+                records = []
+                if (
+                    _use_cache
+                    and _cached is not None
+                    and time.monotonic() - _cached[0] < 60
+                    and begin >= _cached[1]
+                    and end <= _cached[2]
+                ):
+                    records = [
+                        r
+                        for r in _cached[3]
+                        if r.begin and r.end and r.end > begin and r.begin < end
+                    ]
+                if not records:
+                    async with coordinator.lock:
+                        _found = await coordinator.client.search_files(
+                            begin, end, channel=channel_index
                         )
-                        + frame.payload
-                    )
-                    frames += 1
-                await archive.close()
-                archive = None
-        except (asyncio.CancelledError, ConnectionResetError):
-            _LOGGER.debug("Archive playback for channel %s stopped by the client", channel_index)
-        except XmeyeError as err:
-            _LOGGER.warning("Archive playback for channel %s dropped: %s", channel_index, err)
-            if not sent_header:
+                    if _use_cache:
+                        _DAY_CACHE[_cache_key] = (
+                            time.monotonic(),
+                            begin,
+                            end,
+                            _found,
+                        )
+                    records = [
+                        r
+                        for r in _found
+                        if r.begin and r.end and r.end > begin and r.begin < end
+                    ]
+            except XmeyeError as err:
                 return web.Response(status=HTTPStatus.BAD_GATEWAY, text=str(err))
-        finally:
-            if archive is not None:
-                await archive.close()
-            _LOGGER.debug(
-                "Archive for channel %s: %d frames from %d recordings, %d service blocks dropped",
-                channel_index,
-                frames,
-                len(wanted),
-                skipped,
+
+            # A recording that started before the requested moment still holds it.
+            wanted = sorted(
+                (r for r in records if r.begin and r.end and r.end > begin and r.begin < end),
+                key=lambda r: r.begin,
+            )
+            if not wanted:
+                return web.Response(
+                    status=HTTPStatus.NOT_FOUND, text="No recordings in that range"
+                )
+
+            response = web.StreamResponse(
+                status=HTTPStatus.OK,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
             )
 
-        return response
+            sent_header = False
+            frames = skipped = 0
+            archive: ArchiveStream | None = None
+            # One clock for the whole run, so crossing into the next recording is
+            # just another keyframe the timeline follows.
+            clock = MediaClock()
+            # Local patch: audio timeline in epoch seconds, anchored to
+            # each block's own timestamp, advanced by block durations.
+            audio_at: float | None = None
+            audio_for: str | None = None
+
+            try:
+                # One recording is one session, so playing across a stretch of the
+                # day means walking the files in order.
+                for record in wanted:
+                    # Local patch: short login attempts on fresh sockets.
+                    # One 15s login used to become a 502 whenever the
+                    # recorder's session slots were momentarily full; a few
+                    # short tries usually land as soon as a slot frees.
+                    archive = None
+                    start_error = None
+                    for attempt in range(6):
+                        archive = ArchiveStream(
+                            entry.data["host"],
+                            username=entry.data["username"],
+                            password=entry.data["password"],
+                            port=entry.data["port"],
+                            channel=channel_index,
+                            timeout=2.0,
+                        )
+                        archive.stream_index = stream_index
+                        try:
+                            await archive.start()
+                            start_error = None
+                            break
+                        except XmeyeError as err:
+                            start_error = err
+                            await archive.close()
+                            archive = None
+                            if attempt < 5:
+                                await asyncio.sleep(0.5)
+                    if start_error is not None:
+                        raise start_error
+                    # The moment asked for is passed to every recording of the run.
+                    # The firmware starts the file there, to the second, and ignores
+                    # it outside the file's own bounds — so only the recording that
+                    # holds the moment acts on it, and the rest play from their
+                    # start. Without it a click at 14:30 inside a recording that
+                    # began at 14:22 played from 14:22, and these run to
+                    # thirty-eight minutes: aiming at the timeline was pointless.
+                    async for frame in archive.frames(record, begin=begin, timeout=6):
+                        # Local patch: bail out promptly on client disconnect
+                        # instead of waiting for the next frame/timeout, so
+                        # abandoned archive sessions free their recorder
+                        # login slot quickly during rapid seeking.
+                        if request.transport is not None and request.transport.is_closing():
+                            raise ConnectionResetError("archive client disconnected")
+                        if frame.type is FrameType.AUDIO:
+                            # Local patch: carry archive sound to the browser.
+                            # Flag 2 stamp packs the block media time (epoch
+                            # ms << 6) with the codec/rate code in the low
+                            # bits; the panel releases sound by media time,
+                            # so it resyncs itself after any speed change.
+                            # Dropped until the stream header went out.
+                            if not sent_header:
+                                continue
+                            codec = MUX_AUDIO_CODECS.get(frame.codec)
+                            if codec is None or not frame.sample_rate:
+                                continue
+                            try:
+                                rate_index = SAMPLE_RATES.index(frame.sample_rate) + 1
+                            except ValueError:
+                                continue
+                            if frame.timestamp is not None:
+                                stamp_s = frame.timestamp.timestamp()
+                                if (
+                                    audio_at is None
+                                    or audio_for != record.name
+                                    or stamp_s > audio_at + 1.0
+                                    or stamp_s < audio_at - 60
+                                ):
+                                    audio_at = stamp_s
+                                    audio_for = record.name
+                            elif audio_at is None or audio_for != record.name:
+                                # Audio frames carry no timestamp of their
+                                # own, and record.begin is the FILE start,
+                                # not the seek moment inside it: anchoring
+                                # there put sound minutes behind the picture
+                                # and the panel dropped it all as stale.
+                                # The video clock sits at this moment in
+                                # the stream, so anchor to it instead.
+                                audio_for = record.name
+                                audio_at = (
+                                    clock.at if clock.at is not None else begin.timestamp()
+                                )
+                            # Packets dropped while the client was not
+                            # reading would otherwise leave audio_at
+                            # permanently behind the video clock (and
+                            # the panel dropping sound as stale for the
+                            # rest of the file). Resync on drift.
+                            if (
+                                audio_at is not None
+                                and clock.at is not None
+                                and abs(audio_at - clock.at) > 0.5
+                            ):
+                                audio_at = clock.at
+                            media_ms = int(audio_at * 1000)
+                            audio_at += len(frame.payload) / frame.sample_rate
+                            await response.write(
+                                _FRAME_HEADER.pack(
+                                    2,
+                                    len(frame.payload),
+                                    float(media_ms * 64 + (codec | (rate_index << 4))),
+                                )
+                                + frame.payload
+                            )
+                            continue
+                        if not frame.is_video or not frame.has_valid_nal:
+                            skipped += not frame.has_valid_nal
+                            continue
+
+                        if not sent_header:
+                            if not frame.keyframe:
+                                continue
+                            header = json.dumps(
+                                {
+                                    "codec": frame.codec,
+                                    "width": frame.width,
+                                    "height": frame.height,
+                                    "fps": frame.fps or 25,
+                                    "start": begin.isoformat(),
+                                    "end": end.isoformat(),
+                                }
+                            ).encode()
+                            await response.prepare(request)
+                            await response.write(len(header).to_bytes(4, "little") + header)
+                            sent_header = True
+
+                        stamp = clock.stamp(frame, record.begin) * 1000
+                        await response.write(
+                            _FRAME_HEADER.pack(
+                                1 if frame.keyframe else 0, len(frame.payload), stamp
+                            )
+                            + frame.payload
+                        )
+                        frames += 1
+                    await archive.close()
+                    archive = None
+            except (asyncio.CancelledError, ConnectionResetError):
+                _LOGGER.debug("Archive playback for channel %s stopped by the client", channel_index)
+            except XmeyeError as err:
+                _LOGGER.warning("Archive playback for channel %s dropped: %s", channel_index, err)
+                if not sent_header:
+                    return web.Response(status=HTTPStatus.BAD_GATEWAY, text=str(err))
+            finally:
+                if archive is not None:
+                    await archive.close()
+                _LOGGER.debug(
+                    "Archive for channel %s: %d frames from %d recordings, %d service blocks dropped",
+                    channel_index,
+                    frames,
+                    len(wanted),
+                    skipped,
+                )
+
+            return response
+        finally:
+            if _archive_acquired:
+                _archive_lock.release()
+            if _ARCHIVE_TASKS.get(_archive_key) is _this_task:
+                _ARCHIVE_TASKS.pop(_archive_key, None)
 
 
 
@@ -323,7 +484,18 @@ class _VideoSession:
         self.pumps.clear()
         for task in pumps:
             task.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pumps, return_exceptions=True), timeout=10
+            )
+        except TimeoutError:
+            # Local patch: a pump that ignores cancellation must not
+            # wedge disconnect teardown forever, holding its recorder
+            # connection indefinitely behind a dead socket.
+            _LOGGER.warning(
+                "Video session close timed out with %d pump(s) still running",
+                len(pumps),
+            )
 
     async def _say(
         self,
@@ -353,7 +525,12 @@ class _VideoSession:
                 "retryIn": round(retry_in),
             }
         ).encode()
-        await self.queue.put((MUX_ERROR, channel, 0, 0.0, payload))
+        try:
+            await asyncio.wait_for(
+                self.queue.put((MUX_ERROR, channel, 0, 0.0, payload)), timeout=2.0
+            )
+        except TimeoutError:
+            pass
 
     async def _pump(self, channel: int) -> None:
         """One channel, kept alive: a stream that ends or falls silent is redialled.
@@ -574,8 +751,11 @@ class XmeyeWallSocketView(HomeAssistantView):
                     # Awaited, not fired and forgotten: this is where a browser
                     # that reads slowly pushes back on us, and the queue above it
                     # is what decides which frames to drop when it does.
-                    await socket.send_bytes(
-                        _MUX_HEADER.pack(kind, channel, flags, len(payload), stamp) + payload
+                    await asyncio.wait_for(
+                        socket.send_bytes(
+                            _MUX_HEADER.pack(kind, channel, flags, len(payload), stamp) + payload
+                        ),
+                        timeout=5,
                     )
                     sent += 1
             except asyncio.CancelledError:
@@ -589,11 +769,23 @@ class XmeyeWallSocketView(HomeAssistantView):
                 # tears the channels down.
                 _LOGGER.debug("Video socket writer for %s stopped: %s", entry_id, err)
                 debuglog.note(self.hass, "ws", f"writer stopped: {err}")
-                await socket.close()
+                try:
+                    await asyncio.wait_for(socket.close(), timeout=5)
+                except Exception:
+                    pass
+                # Local patch: do not wait for the reader loop to
+                # notice the dead socket (it may be stuck behind this
+                # very writer); tear the session down from here too.
+                # session.close() is idempotent, so the handler's
+                # finally calling it again is harmless.
+                if session is not None:
+                    asyncio.create_task(session.close())
 
         try:
             debuglog.note(self.hass, "ws", "socket opened")
             async for message in socket:
+                if message.type is WSMsgType.CLOSE:
+                    break
                 if message.type is not WSMsgType.TEXT:
                     continue
                 try:
@@ -606,6 +798,11 @@ class XmeyeWallSocketView(HomeAssistantView):
                 except (ValueError, TypeError, AttributeError):
                     continue
                 if not wanted:
+                    # Local patch: an empty channel list means "carry
+                    # nothing": drop every pump instead of holding the
+                    # recorder connections behind an idle socket.
+                    if session is not None:
+                        session.set_channels({})
                     continue
 
                 if session is None:
@@ -617,7 +814,12 @@ class XmeyeWallSocketView(HomeAssistantView):
         finally:
             if writer is not None:
                 writer.cancel()
-                await asyncio.gather(writer, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(writer, return_exceptions=True), timeout=5
+                    )
+                except TimeoutError:
+                    pass
             if session is not None:
                 await session.close()
             _LOGGER.debug("Video socket for %s: %d records", entry_id, sent)

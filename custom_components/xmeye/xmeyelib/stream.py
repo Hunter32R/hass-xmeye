@@ -81,6 +81,8 @@ class _MediaSession:
         try:
             reply = await authenticate(self._conn, self._username, self._password)
         except BaseException:
+            # Local patch: a timed-out login must not leave the socket
+            # (and the recorder slot behind it) dangling.
             await self._conn.close()
             raise
         if reply.get("Ret") not in OK_CODES:
@@ -137,6 +139,20 @@ class _MediaSession:
                 except asyncio.CancelledError:
                     pass
             (data or self._conn).disable_media()
+            # Local patch: log out before dropping the socket so the
+            # recorder frees the session slot at once instead of
+            # waiting out its idle timeout.
+            if self._conn.connected and self._conn.session:
+                try:
+                    await asyncio.wait_for(
+                        self._conn.send(
+                            Msg.LOGOUT,
+                            {"Name": "", "SessionID": self.session_id},
+                        ),
+                        timeout=1.0,
+                    )
+                except Exception:
+                    pass
         finally:
             try:
                 if data is not None:
@@ -222,14 +238,27 @@ class LiveStream(_MediaSession):
         """Stop the stream cleanly, leaving the connection open."""
         if self._started:
             try:
-                await self._conn.send(Msg.MONITOR_START, self._payload("Stop"))
-            except XmeyeError:
+                await asyncio.wait_for(
+                    self._conn.send(Msg.MONITOR_START, self._payload("Stop")),
+                    timeout=1.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Local patch: a failed Stop must not veto closing the
+                # socket. send() can also fail with OSError on drain.
                 pass
             self._started = False
 
     async def close(self) -> None:
-        await self.stop()
-        await super().close()
+        # Local patch: super().close() in a finally. stop() first used
+        # to be able to raise past it (drain OSError, cancellation),
+        # orphaning the connection: its reader task kept the socket
+        # and the recorder slot forever, dropping packets nobody read.
+        try:
+            await self.stop()
+        finally:
+            await super().close()
 
     async def frames(
         self,
@@ -457,8 +486,13 @@ class ArchiveStream(_MediaSession):
             return
         self._started = False
         try:
-            await self._conn.send(Msg.PLAY, self._payload("DownloadStop", name, begin, end))
-        except XmeyeError:
+            await asyncio.wait_for(
+                self._conn.send(
+                    Msg.PLAY, self._payload("DownloadStop", name, begin, end)
+                ),
+                timeout=1.0,
+            )
+        except Exception:
             pass
         self._media.disable_media()
 
@@ -551,14 +585,23 @@ class TalkStream(_MediaSession):
             self._tail = b""
 
     async def close(self) -> None:
-        if self._started:
-            try:
-                await self.flush()
-                await self._conn.send(Msg.TALK_START, self._payload("Stop"))
-            except XmeyeError:
-                pass
-            self._started = False
-        await super().close()
+        # Local patch: same as LiveStream.close - super().close() in a
+        # finally, so a failed Stop can never orphan the socket.
+        try:
+            if self._started:
+                try:
+                    await asyncio.wait_for(self.flush(), timeout=1.0)
+                    await asyncio.wait_for(
+                        self._conn.send(Msg.TALK_START, self._payload("Stop")),
+                        timeout=1.0,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                self._started = False
+        finally:
+            await super().close()
 
 
 __all__ = ["ArchiveStream", "LiveStream", "StreamType", "TalkStream"]

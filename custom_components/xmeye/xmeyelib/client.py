@@ -340,7 +340,25 @@ class XmeyeClient:
         """Connection state of each channel (NVR and HVR only)."""
         raw = await self.get_config("NetWork.ChnStatus", check=False)
         if not isinstance(raw, list):
-            return []
+            # IPCs (single-channel XM devices) do not support
+            # NetWork.ChnStatus. Synthesize Connected statuses from the
+            # device channel count so panel/entities have a channel list.
+            try:
+                info = await self.device_info()
+            except Exception:
+                return []
+            try:
+                titles = await self.channel_titles()
+            except Exception:
+                titles = []
+            return [
+                ChannelStatus(
+                    index=i,
+                    name=titles[i] if i < len(titles) else "",
+                    status="Connected",
+                )
+                for i in range(info.channels)
+            ]
         return [ChannelStatus.from_raw(i, item) for i, item in enumerate(raw)]
 
     async def online_channels(self) -> list[ChannelStatus]:

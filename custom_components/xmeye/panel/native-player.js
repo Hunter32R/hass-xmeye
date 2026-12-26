@@ -441,9 +441,10 @@ export class AudioOut {
     this.at = 0;
     this.blocks = 0;
     this.restarts = 0;
+    this._sources = new Set();
   }
 
-  play(codec, rate, bytes) {
+  play(codec, rate, bytes, playbackRate = 1) {
     let samples = decodeAudio(codec, bytes);
     if (!samples || !samples.length) return;
     let sampleRate = rate;
@@ -463,10 +464,27 @@ export class AudioOut {
     buffer.copyToChannel(samples, 0);
     const source = this.context.createBufferSource();
     source.buffer = buffer;
+    source.playbackRate.value = playbackRate || 1;
     source.connect(this.gain);
+    if (!this._sources) this._sources = new Set();
+    this._sources.add(source);
+    source.onended = () => this._sources.delete(source);
     source.start(this.at);
-    this.at += samples.length / sampleRate;
+    this.at += samples.length / sampleRate / (playbackRate || 1);
     this.blocks += 1;
+  }
+
+  /** Drop everything already scheduled, e.g. after a speed change. */
+  flush() {
+    if (this._sources) {
+      for (const source of this._sources) {
+        try {
+          source.stop();
+        } catch (err) {}
+      }
+      this._sources.clear();
+    }
+    this.at = 0;
   }
 
   /** Change the volume, smoothly: a jump in gain is a click. */
@@ -549,6 +567,9 @@ export class NativePlayer {
     this._pendingFrame = null;
     //: Frames waiting to be fed to the decoder.
     this._backlog = [];
+    //: Local patch: archive sound blocks waiting for paced release.
+    this._audioBacklog = [];
+    this._nextAudioAt = 0;
     this._feeding = false;
     //: Our own frame timeline in microseconds. The recorder stamps time to the
     //: second, so dozens of consecutive frames share a mark. Some decoders
@@ -683,7 +704,14 @@ export class NativePlayer {
         // Hold back reading until what we have is shown: the browser turns that
         // into backpressure, so the recorder does not push the archive faster
         // than we watch it.
-        while (this.rate && this._backlog.length > READ_AHEAD) {
+        while (
+          this.rate &&
+          // Local patch: read far ahead only at x1. Above x1 a short
+          // lookahead keeps the audio frontier within ~1s of the
+          // picture, so sound returns ~1s after dropping back to x1
+          // instead of waiting for the picture to drain 120 frames.
+          this._backlog.length > (this.rate !== 1 ? 30 : READ_AHEAD)
+        ) {
           if (this.controller.signal.aborted) return;
           await new Promise((r) => setTimeout(r, 20));
         }
@@ -722,7 +750,20 @@ export class NativePlayer {
           const length = view.getUint32(1, true);
           const stamp = view.getFloat64(5, true);
           if (buffer.length < 13 + length) break;
-          this._enqueue(buffer.subarray(13, 13 + length).slice(), flags & 1, stamp);
+          const payload = buffer.subarray(13, 13 + length).slice();
+          // Local patch: flag 2 is an archive sound block; the stamp field
+          // then carries the live-mux audio flags, not a timestamp.
+          if (flags & 2) {
+            // Local patch: stamp packs media time (epoch ms << 6) with
+            // the codec/rate code in the low bits.
+            const packed = Math.round(stamp);
+            (this._audioBacklog ||= []).push({
+              payload,
+              flags: packed % 64,
+              mediaMs: Math.floor(packed / 64),
+            });
+          }
+          else this._enqueue(payload, flags & 1, stamp);
           buffer = buffer.subarray(13 + length);
         }
       }
@@ -1050,6 +1091,57 @@ export class NativePlayer {
 
       if (this.paused) return;
       const now = performance.now();
+      // Local patch: release archive sound on the same paced clock as the
+      // picture. Blocks arrive in bursts at recorder speed; pushing them
+      // straight into AudioOut ran its queue ahead and restarted it every
+      // second or so, which is the chopped, occasional sound. One block
+      // per tick at the media pace keeps it continuous at x1. At other
+      // speeds blocks are released by media time and played through a
+      // playbackRate-matched source, so sound stays in sync at any
+      // speed (ducked above x2; see setRate/setGain).
+      if (this._audioBacklog && this._audioBacklog.length) {
+        if (this._clockStart !== null && this._mediaStart !== null) {
+          // Local patch: release by each block's own media time, sent
+          // by the server in the same epoch-ms domain as the video
+          // stamps. Blocks behind the picture clock are dropped, so
+          // after a speed change sound resyncs by itself within a
+          // second or so instead of trailing the skipped stretch.
+          // The AudioOut ahead-gate still paces blocks smoothly.
+          // Deliberately not gated on decoder readiness: at x4/x8 the
+          // decode queue stays full for stretches, and gating sound
+          // on it dropped audio while the picture kept stepping.
+          const mediaNow =
+            this._mediaStart + (now - this._clockStart) * (this.rate || 1);
+          const audible = this._resumeAudio();
+          while (this._audioBacklog.length) {
+            const item = this._audioBacklog[0];
+            if (item.mediaMs === undefined) {
+              if (!audible) break;
+              this._audioBacklog.shift();
+              this.pushAudio(item.payload, item.flags, this.rate || 1);
+              continue;
+            }
+            if (item.mediaMs < mediaNow - 1000) {
+              this._audioBacklog.shift();
+              continue;
+            }
+            // Hold due blocks while inaudible (no AudioOut, or a
+            // suspended context) instead of consuming them into the
+            // void: the picture keeps moving either way, so consumed
+            // blocks are lost sound, held blocks resync on return.
+            if (!audible) break;
+            if (item.mediaMs > mediaNow + 300) break;
+            if (
+              this.audio &&
+              this.audio.blocks &&
+              this.audio.at - this.audio.context.currentTime > 0.6
+            )
+              break;
+            this._audioBacklog.shift();
+            this.pushAudio(item.payload, item.flags, this.rate || 1);
+          }
+        }
+      }
       while (this._backlog.length) {
         const item = this._backlog[0];
         if (this._clockStart === null) {
@@ -1117,7 +1209,14 @@ export class NativePlayer {
     this._clockStart = performance.now();
     this._mediaStart = this.position ?? this._mediaStart;
     this.rate = rate;
+    // Local patch: flush blocks scheduled at the old speed and duck
+    // above x2. The backlog stays: blocks carry media times, so the
+    // release logic resyncs sound to the new pace by itself.
+    if (this.audio && this.audio.flush) this.audio.flush();
+    if (this.audio && this._userGain !== undefined)
+      this.audio.setGain(this._userGain * (rate > 4 ? 0.5 : rate > 2 ? 0.75 : 1));
     this.note("speed", `${rate}x`);
+    this._feed();
   }
 
   _decode(payload, keyframe, stamp) {
@@ -1352,13 +1451,28 @@ export class NativePlayer {
     this.onStats({ ...this.stats });
   }
 
+  /** Ask a suspended AudioContext to run again; true when running. */
+  _resumeAudio() {
+    if (!this.audio) return false;
+    if (this.audio.context.state === "running") return true;
+    const now = performance.now();
+    if (!this.audio._resumeAt || now - this.audio._resumeAt > 2000) {
+      this.audio._resumeAt = now;
+      this.note("sound", `audio context ${this.audio.context.state}, resuming`);
+      this.audio.context.resume().catch((err) =>
+        this.note("sound", `resume failed: ${err}`)
+      );
+    }
+    return false;
+  }
+
   /**
    * A block of sound for this camera.
    *
    * Counted whether or not anyone is listening: that a stream carries sound is
    * worth knowing before the button is pressed.
    */
-  pushAudio(bytes, flags) {
+  pushAudio(bytes, flags, playbackRate = 1) {
     const codec = flags & 0x0f;
     const rate = SAMPLE_RATES[(flags >> 4) - 1];
     if (!this.stats.sound && AUDIO_CODECS[codec]) {
@@ -1367,15 +1481,13 @@ export class NativePlayer {
       queueMicrotask(() => this._publish());
     }
     if (!this.audio || !rate || this.paused) return;
-    // A context that a browser holds suspended plays nothing and says nothing;
-    // ask once more, and put it in the log either way.
-    if (this.audio.context.state !== "running" && !this.audio.nudged) {
-      this.audio.nudged = true;
-      this.note("sound", `audio context ${this.audio.context.state}, resuming`);
-      this.audio.context.resume().catch((err) => this.note("sound", `resume failed: ${err}`));
-    }
+    // A context that a browser holds suspended plays nothing and says
+    // nothing. Resume is retried (throttled): a one-time nudge left
+    // playback silent forever after any later suspension (audio focus
+    // loss, a call, another app), picture running.
+    if (!this._resumeAudio()) return;
     try {
-      this.audio.play(codec, rate, bytes);
+      this.audio.play(codec, rate, bytes, playbackRate);
     } catch (err) {
       if (!this.audio.failed) this.note("sound failed", String(err.message || err));
       this.audio.failed = true;
@@ -1399,7 +1511,10 @@ export class NativePlayer {
       );
       this.audio.close();
     }
-    this.audio = context ? new AudioOut(context, gain) : null;
+    this._userGain = gain;
+    this.audio = context
+      ? new AudioOut(context, gain * ((this.rate || 1) > 4 ? 0.5 : (this.rate || 1) > 2 ? 0.75 : 1))
+      : null;
     if (context) {
       this.note(
         "sound on",
@@ -1412,7 +1527,10 @@ export class NativePlayer {
 
   /** The volume of the sound being heard; nothing when none is. */
   setGain(gain) {
-    if (this.audio) this.audio.setGain(gain);
+    // Local patch: ducked above x2, where sped-up sound is just noise.
+    this._userGain = gain;
+    if (this.audio)
+      this.audio.setGain(gain * ((this.rate || 1) > 4 ? 0.5 : (this.rate || 1) > 2 ? 0.75 : 1));
   }
 
   stop() {
